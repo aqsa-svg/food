@@ -14,6 +14,40 @@ const IMAGE_MODEL = "gemini-3.1-flash-image"; // Nano Banana 2
 const IMAGE_MODALITIES = ["Image"];
 const TEXT_TEMPERATURE = 0.9;
 
+// OpenAI-compatible text providers, auto-selected when their key is present
+// (priority: Groq, then OpenRouter, then Gemini). Generous free tiers, no
+// Gemini daily-quota wall. Model is overridable per provider via env var.
+const TEXT_PROVIDERS = {
+  groq: {
+    url: "https://api.groq.com/openai/v1/chat/completions",
+    defaultModel: "llama-3.3-70b-versatile",
+    envKey: "GROQ_API_KEY",
+    envModel: "GROQ_MODEL",
+  },
+  openrouter: {
+    url: "https://openrouter.ai/api/v1/chat/completions",
+    defaultModel: "meta-llama/llama-3.3-70b-instruct",
+    envKey: "OPENROUTER_API_KEY",
+    envModel: "OPENROUTER_MODEL",
+  },
+} as const;
+
+type TextProvider =
+  | { name: "gemini" }
+  | { name: "groq" | "openrouter"; url: string; key: string; model: string };
+
+function resolveTextProvider(): TextProvider | null {
+  for (const name of ["groq", "openrouter"] as const) {
+    const p = TEXT_PROVIDERS[name];
+    const key = process.env[p.envKey];
+    if (key) {
+      return { name, url: p.url, key, model: process.env[p.envModel] || p.defaultModel };
+    }
+  }
+  if (process.env.GEMINI_API_KEY) return { name: "gemini" };
+  return null;
+}
+
 // Enforce the exact JSON shape so the (thinking-capable) text model can't
 // truncate or drift. Paired with thinkingBudget: 0 below — this is structured
 // extraction, not a task that benefits from reasoning tokens.
@@ -57,7 +91,10 @@ type DecideBody = {
   hunger?: string;
   time?: string;
   diet?: string;
+  cuisine?: string;
+  servings?: number;
   kitchen?: string;
+  exclude?: string[];
 };
 
 type Meal = {
@@ -82,9 +119,12 @@ function getAi(): GoogleGenAI {
  * POST /api/decide
  * ------------------------------------------------------------------------- */
 export async function POST(req: Request) {
-  if (!process.env.GEMINI_API_KEY) {
+  if (!resolveTextProvider()) {
     return NextResponse.json(
-      { error: "GEMINI_API_KEY is not set on the server" },
+      {
+        error:
+          "No LLM key set. Set GROQ_API_KEY, OPENROUTER_API_KEY, or GEMINI_API_KEY on the server.",
+      },
       { status: 500 }
     );
   }
@@ -101,7 +141,14 @@ export async function POST(req: Request) {
     hunger: body.hunger?.trim() || "Normal",
     time: body.time?.trim() || "20 min",
     diet: body.diet?.trim() || "Anything",
+    cuisine: body.cuisine?.trim() || "Any",
+    servings: Math.min(8, Math.max(1, Math.round(Number(body.servings) || 1))),
     kitchen: body.kitchen?.trim() || "",
+    // dishes already shown this session — "Try another" sends these so the
+    // model picks something genuinely different (last 8 keep the prompt small)
+    exclude: Array.isArray(body.exclude)
+      ? body.exclude.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(-8)
+      : [],
   };
 
   /* ---- 1. text / reasoning (grounded only in the inputs) ---- */
@@ -116,15 +163,22 @@ export async function POST(req: Request) {
     );
   }
 
-  /* ---- 2. hero image with graceful fallback chain ---- */
+  /* ---- 2. hero image with graceful fallback chain ----
+   * Only Gemini can generate images (Nano Banana 2); Groq/OpenRouter can't.
+   * So: try AI generation if a Gemini key exists, then a matching real photo,
+   * then the placeholder. An image never blocks the result. */
   let image: string | null = null;
   let imageSource: ImageSource = "none";
 
-  try {
-    image = await generateImage(meal.imagePrompt || meal.dish);
-    imageSource = "generated";
-  } catch (genErr) {
-    console.warn("image generation failed, falling back to photo:", genErr);
+  if (process.env.GEMINI_API_KEY) {
+    try {
+      image = await generateImage(meal.imagePrompt || meal.dish);
+      imageSource = "generated";
+    } catch (genErr) {
+      console.warn("image generation failed, falling back to photo:", genErr);
+    }
+  }
+  if (!image) {
     try {
       image = await fetchMealDbPhoto(meal.dish);
       if (image) imageSource = "photo";
@@ -136,7 +190,7 @@ export async function POST(req: Request) {
   return NextResponse.json({
     dish: meal.dish,
     why: meal.why,
-    servings: meal.servings,
+    servings: inputs.servings, // reflect what the user asked for
     ingredients: meal.ingredients,
     recipe: meal.recipe,
     macros: meal.macros,
@@ -153,26 +207,66 @@ async function pickMeal(inputs: {
   hunger: string;
   time: string;
   diet: string;
+  cuisine: string;
+  servings: number;
   kitchen: string;
+  exclude: string[];
 }): Promise<Meal> {
   const prompt = buildPrompt(inputs);
+  const raw = await generateMealJson(prompt);
+  return normalizeMeal(safeParse(raw));
+}
 
-  const res = await getAi().models.generateContent({
-    model: TEXT_MODEL,
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: RESPONSE_SCHEMA,
-      temperature: TEXT_TEMPERATURE,
-      // no reasoning tokens for a structured pick — avoids thought-token
-      // truncation that produced intermittent invalid JSON (502s)
-      thinkingConfig: { thinkingBudget: 0 },
+// Generate the meal JSON from whichever provider is configured.
+async function generateMealJson(prompt: string): Promise<string> {
+  const provider = resolveTextProvider();
+  if (!provider) throw new Error("no text provider configured");
+
+  if (provider.name === "gemini") {
+    const res = await getAi().models.generateContent({
+      model: TEXT_MODEL,
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+        responseSchema: RESPONSE_SCHEMA,
+        temperature: TEXT_TEMPERATURE,
+        // no reasoning tokens for a structured pick — avoids thought-token
+        // truncation that produced intermittent invalid JSON (502s)
+        thinkingConfig: { thinkingBudget: 0 },
+      },
+    });
+    return res.text ?? "";
+  }
+
+  // Groq / OpenRouter — OpenAI-compatible chat completions in JSON mode
+  const res = await fetch(provider.url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${provider.key}`,
     },
+    body: JSON.stringify({
+      model: provider.model,
+      temperature: TEXT_TEMPERATURE,
+      response_format: { type: "json_object" },
+      messages: [
+        {
+          role: "system",
+          content:
+            "You are a decisive, grounded meal picker. Reply with a single JSON object only, no prose or markdown.",
+        },
+        { role: "user", content: prompt },
+      ],
+    }),
   });
-
-  const raw = res.text ?? "";
-  const parsed = safeParse(raw);
-  return normalizeMeal(parsed);
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(`${provider.name} ${res.status}: ${detail.slice(0, 200)}`);
+  }
+  const data = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  return data.choices?.[0]?.message?.content ?? "";
 }
 
 function buildPrompt(inputs: {
@@ -180,11 +274,19 @@ function buildPrompt(inputs: {
   hunger: string;
   time: string;
   diet: string;
+  cuisine: string;
+  servings: number;
   kitchen: string;
+  exclude: string[];
 }): string {
   const kitchenLine = inputs.kitchen
     ? `- In my kitchen right now: ${inputs.kitchen}`
     : `- In my kitchen right now: (not specified — do NOT assume any ingredients)`;
+
+  const excludeLine =
+    inputs.exclude.length > 0
+      ? `\n- Already suggested (you MUST pick a genuinely DIFFERENT dish — not any of these and not a trivial rename): ${inputs.exclude.join("; ")}`
+      : "";
 
   return `You are a decisive, grounded meal picker. Based ONLY on the inputs below, choose EXACTLY ONE meal for the person to eat right now.
 
@@ -192,25 +294,30 @@ Hard rules:
 - Stay grounded ONLY in the given inputs. Never invent constraints, allergies, goals, or preferences the user did not state.
 - Respect the time-to-cook budget strictly. The recipe must be realistically doable in that time.
 - Respect the diet strictly (Veg = vegetarian, High-protein = protein-forward, Light = lower calorie, Anything = no restriction).
+- If a cuisine other than "Any" is given, the dish MUST be in that cuisine's style (its typical techniques and flavours), while still using the listed kitchen ingredients. If "Any", choose whatever fits best.
 - If ingredients are listed under "In my kitchen", the dish MUST use them. If none are listed, pick something sensible without pretending they have specific items.
 - Beyond the listed kitchen items, only assume basic staples (salt, pepper, cooking oil or butter, water). Do NOT introduce other specific ingredients the user did not mention.
 - Match the mood and hunger level (e.g. Lazy + 5 min = minimal effort; Starving = larger/filling).
+- If an "Already suggested" list is given, you MUST choose a genuinely different dish — a different preparation or format (for example soup vs stir-fry vs baked vs omelette vs porridge vs sandwich), NOT the same dish reworded and NOT the same ingredients merely rearranged into another "rice bowl".
 - The "why" is one warm, human sentence (max 30 words) that references the actual inputs (their mood, time, diet, or ingredients). No clichés, no invented facts.
-- Macros are a realistic estimate for ONE serving.
+- Make the recipe for exactly ${inputs.servings} serving(s): scale every ingredient quantity to feed ${inputs.servings}, and set "servings" to ${inputs.servings}.
+- Macros are a realistic estimate for ONE serving (not the whole batch).
 
 Inputs:
 - Mood: ${inputs.mood}
 - How hungry: ${inputs.hunger}
 - Time to cook: ${inputs.time}
 - Diet: ${inputs.diet}
-${kitchenLine}
+- Cuisine: ${inputs.cuisine}
+- Servings needed: ${inputs.servings}
+${kitchenLine}${excludeLine}
 
 Return EXACTLY this JSON object and nothing else (no markdown fences, no commentary):
 {"dish":"","why":"","servings":1,"ingredients":["",""],"recipe":["","",""],"macros":{"kcal":0,"protein":0,"carbs":0,"fat":0},"imagePrompt":""}
 
 Notes on fields:
-- "servings": how many servings the recipe makes (usually 1, sometimes 2). Macros are per serving.
-- "ingredients": a real ingredient list WITH QUANTITIES, one item per entry (e.g. "2 large eggs", "1 cup cooked rice", "1 handful baby spinach", "1 tbsp butter"). Build it around the listed kitchen items; beyond those, only include basic staples. Do not invent specific ingredients the user did not mention.
+- "servings": set this to ${inputs.servings} (the number requested). Macros stay per single serving.
+- "ingredients": a real ingredient list WITH QUANTITIES scaled for ${inputs.servings} serving(s), one item per entry (e.g. "2 large eggs", "1 cup cooked rice", "1 handful baby spinach", "1 tbsp butter"). Build it around the listed kitchen items; beyond those, only include basic staples. Do not invent specific ingredients the user did not mention.
 - "recipe": 4 to 6 clear, complete method steps in order (no step numbers in the text itself). Each step is one concrete action.
 - "imagePrompt": a short, appetizing food-photography description of the finished dish (plating, lighting, close-up), no text/watermarks.`;
 }
