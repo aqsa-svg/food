@@ -20,7 +20,10 @@ const TEXT_TEMPERATURE = 0.9;
 const TEXT_PROVIDERS = {
   groq: {
     url: "https://api.groq.com/openai/v1/chat/completions",
-    defaultModel: "llama-3.3-70b-versatile",
+    // Groq retires models fast — llama-3.3-70b-versatile was decommissioned
+    // (404 model_not_found). gpt-oss-120b is a current, capable, JSON-clean
+    // model. Override per deploy with GROQ_MODEL if this one is retired too.
+    defaultModel: "openai/gpt-oss-120b",
     envKey: "GROQ_API_KEY",
     envModel: "GROQ_MODEL",
   },
