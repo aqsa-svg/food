@@ -103,6 +103,12 @@ export default function Page() {
             Tell it your mood and what&apos;s lying around. It picks one meal and
             tells you exactly why it fits.
           </p>
+          <ul className="feats">
+            <li>One clear pick</li>
+            <li>A real recipe</li>
+            <li>Calories &amp; protein</li>
+            <li>Why it fits</li>
+          </ul>
         </div>
         <div className="ethos">
           <b>Grounded.</b> It only uses what you tell it. No invented
